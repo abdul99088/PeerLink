@@ -1,0 +1,22 @@
+﻿# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+
+# Generated peer storage
+peer_data*/
+peer_data/
+
+# Generated binary test files
+test_files/*.bin
+
+# IDE files
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp
