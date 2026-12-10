@@ -20,3 +20,10 @@ test_files/*.bin
 
 # Temporary files
 *.tmp
+
+# Local diagnostics and generated test files
+crash_diagnostic*.txt
+demo_*.bin
+received*.bin
+main_backup.py
+update_*.py

@@ -1,277 +1,284 @@
-
 # PeerLink
-### UDP-Based Peer-to-Peer Group Chat and Distributed File Sharing System
 
-PeerLink is a Computer Networks course project that aims to implement a decentralized peer-to-peer (P2P) application using Python and UDP sockets.
+**Decentralized UDP Group Communication and Fault-Tolerant Distributed File Sharing**
 
-The system allows multiple peers to discover one another, exchange group chat messages, and share files through distributed chunk storage. It also implements reliability mechanisms on top of UDP to support reliable communication and file transfers.
+PeerLink is a Python-based peer-to-peer (P2P) application that combines group messaging with distributed file storage. Peers discover one another, exchange messages directly over UDP, and cooperate to store, replicate, locate, and download file chunks.
 
-**Project Status:** In Development  
-**Current Test Status:** 35 Tests Passing  
-**Repository:** https://github.com/abdul99088/PeerLink
+The design avoids a central file-storage server: participating peers contribute storage and serve chunks to other peers. A bootstrap peer is used to introduce a joining peer to the network; it is not a central file repository.
 
----
+## Project Team
 
-## Project Objectives
+| # | Name | CMS ID |
+|---|---|---:|
+| 1 | Abdul Vassay | 502270 |
+| 2 | Ibrahim Umar | 432295 |
+| 3 | Atif Qayyum | 482865 |
+| 4 | Syed Muhammad Abdullah Shah | 501104 |
 
-The main objectives of PeerLink are:
+**Instructor:** Dr Umer Farooq
+**Department:** Computer & Software Engineering, CEME, NUST
 
-- Implement peer discovery and membership management.
-- Enable group communication between connected peers.
-- Implement reliable message delivery over UDP.
-- Detect graceful peer departures and unexpected peer failures.
-- Split files into fixed-size chunks.
-- Distribute chunks across multiple peers.
-- Replicate chunks to improve availability.
-- Support multi-source file downloads.
-- Recover downloads when a peer becomes unavailable.
+## Main Features
 
----
+### Peer discovery and membership
+- A peer can start a network or join through a known bootstrap peer.
+- Membership information is exchanged using `JOIN` and `PEER_LIST` messages.
+- Heartbeats are sent periodically; peers that exceed the configured timeout are removed.
+- Graceful departure is announced with a `LEAVE` message.
+- Membership callbacks allow file distribution and replica-recovery logic to react to peer joins and departures.
 
-## Implemented Features
+### Group communication
+- Text entered in a peer's console is sent to the known peers as a `CHAT` message.
+- The UDP transport uses acknowledgements, retransmission, and duplicate detection for supported reliable messages.
 
-### 1. Peer Discovery and Membership
-- Peers can join an existing network through a bootstrap peer.
-- Maintain information about active peers.
-- Exchange peer lists.
-- Use periodic heartbeat messages to monitor peer availability.
-- Detect graceful departures and unexpected peer failures.
+### Distributed file sharing
+- Files are imported into a manifest and divided into fixed-size chunks (64 KiB by default).
+- Chunks are placed on storage peers using a deterministic round-robin placement plan.
+- The configured replication factor is **2**; replicas for a chunk are assigned to distinct peers.
+- Peers exchange file manifests and request chunks from peers that advertise their locations.
+- A downloader can obtain different chunks from different peers and reconstruct the original file.
+- Chunk and reconstructed-file integrity are checked using SHA-256 hashes.
 
-### 2. Group Chat
-- Send messages to connected peers.
-- Use UDP for communication.
-- Implement acknowledgements and retransmission.
-- Suppress duplicate messages.
+### Fault tolerance
+- Heartbeat timeouts and graceful leave notifications update membership.
+- The distribution and registry services remove departed peers from chunk-location information and can restore lost replicas when a surviving copy is available.
+- The downloader can fall back to another replica if a chunk source becomes unavailable.
 
-### 3. Reliable UDP Communication
-UDP does not guarantee delivery, ordering, or duplicate protection.
+## Technology
 
-PeerLink implements additional mechanisms, including:
-- Sequence numbers.
-- Acknowledgements (ACKs).
-- Timeout-based retransmission.
-- Duplicate detection.
+- **Language:** Python 3
+- **Networking:** IPv4 UDP sockets
+- **Reliability:** Application-level ACKs, retransmission, and duplicate suppression
+- **Serialization:** Binary packet headers and compact JSON manifests
+- **Integrity:** SHA-256
+- **Testing:** Python `unittest`
 
-### 4. Distributed File Storage
-- Split files into fixed-size chunks (64 KB).
-- Calculate SHA-256 hashes for file and chunk integrity.
-- Store chunks using their content hashes.
-- Generate and exchange file manifests.
-- Reconstruct files and verify their integrity.
+The project uses Python's standard library; `requirements.txt` is currently empty.
 
-### 5. Chunk Transfer
-- Divide chunks into smaller UDP-compatible segments.
-- Reassemble segments at the receiving peer.
-- Handle out-of-order segment arrival.
-- Verify completed chunks using SHA-256.
-- Store successfully received chunks.
-
-### 6. Manifest Transfer
-- Serialize file metadata into JSON.
-- Fragment large manifests into UDP-compatible payloads.
-- Reassemble manifests at the receiving peer.
-- Validate and import received metadata.
-
-### 7. Chunk Placement
-- Plan distribution of chunks across different peers.
-- Support configurable replication factors.
-- Avoid placing replicas of the same chunk on the same peer.
-- Distribute storage responsibilities in a balanced manner.
-
----
-
-## Technology Stack
-
-| Technology | Purpose |
-|---|---|
-| Python | Core implementation |
-| UDP Sockets | Peer-to-peer communication |
-| Threading | Background network receivers |
-| Struct | Binary protocol encoding |
-| JSON | File manifest serialization |
-| SHA-256 | File and chunk integrity |
-| Unittest | Automated testing |
-
-No external Python packages are currently required.
-
----
-
-## Project Architecture
+## Repository Structure
 
 ```text
 PeerLink/
-│
-├── main.py
 ├── config.py
-│
+├── main.py
+├── control.py
+├── control_client.py
 ├── networking/
-│   ├── __init__.py
-│   ├── transport.py
-│   └── membership.py
-│
+│   ├── membership.py
+│   └── transport.py
 ├── protocol/
-│   ├── __init__.py
-│   ├── messages.py
 │   ├── codec.py
+│   ├── messages.py
+│   ├── manifest_transfer.py
+│   ├── chunk_request.py
+│   ├── chunk_request_service.py
 │   ├── chunk_transfer.py
 │   ├── chunk_receiver.py
-│   └── manifest_transfer.py
-│
+│   ├── chunk_location_service.py
+│   ├── distribution_service.py
+│   └── multi_source_downloader.py
 ├── storage/
 │   ├── file_manager.py
-│   └── placement.py
-│
+│   ├── placement.py
+│   └── chunk_registry.py
 ├── tests/
-│   ├── test_protocol.py
-│   ├── test_storage.py
-│   ├── test_placement.py
-│   ├── test_chunk_transfer.py
-│   ├── test_chunk_receiver.py
-│   ├── test_chunk_network.py
-│   ├── test_manifest_transfer.py
-│   └── test_manifest_network.py
-│
-├── docs/
-│   └── protocol_spec.md
-│
-├── requirements.txt
-└── README.md
+└── docs/
+    └── protocol_spec.md
 ```
 
----
+## Requirements
 
-## Getting Started
+- Windows, Linux, or macOS
+- Python 3.10+ (the project was developed and tested with Python 3.14)
+- A terminal
+- For multi-machine use: peers must be able to reach one another over the LAN, and the relevant UDP ports must be allowed by the host firewall.
 
-### Prerequisites
+No third-party Python package is listed in `requirements.txt`.
 
-- Python 3.10 or newer.
-- Windows, Linux, or macOS.
-- Git.
+## Setup
 
-### 1. Clone the Repository
+Clone the repository:
 
 ```bash
 git clone https://github.com/abdul99088/PeerLink.git
 cd PeerLink
 ```
 
-### 2. Run Peer A (Bootstrap Peer)
+Create and activate a virtual environment (optional):
+
+**Windows CMD**
+```cmd
+python -m venv .venv
+.venv\Scripts\activate
+```
+
+**PowerShell**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+There are no third-party requirements to install at present.
+
+## Run PeerLink
+
+Each peer needs a unique name and communication port. The discovery port is calculated automatically:
+
+```text
+Discovery port = Communication port + 10000
+```
+
+For example, a peer using communication port `5001` listens for membership traffic on discovery port `15001`.
+
+### Start the bootstrap peer
+
+In the first terminal:
 
 ```bash
 python main.py A 5001
 ```
 
-### 3. Join Additional Peers
+This peer starts a new network and waits for other peers to join.
 
-Open separate terminals and execute:
+### Start additional peers
+
+In separate terminals on the **same computer**, for example:
 
 ```bash
 python main.py B 5002 127.0.0.1:15001
-```
-
-```bash
 python main.py C 5003 127.0.0.1:15001
-```
-
-```bash
 python main.py D 5004 127.0.0.1:15001
 ```
 
-The above commands demonstrate four peers running on the same computer using localhost.
+The bootstrap argument is the bootstrap peer's **discovery address**, not its communication port.
 
-### 4. Available Commands
+### Run on different computers (LAN)
 
-```text
-/peers    Display connected peers
-/quit     Gracefully leave the network
+The current configuration binds the UDP sockets to `0.0.0.0` and advertises a selected LAN IPv4 address. Each machine must use its own reachable LAN address.
+
+On each computer, find its IPv4 address (Windows):
+
+```cmd
+ipconfig
 ```
 
----
+Start the first peer, specifying its LAN address:
 
-## Testing
+```cmd
+python main.py A 5001 --ip 192.168.1.10
+```
 
-PeerLink uses Python's built-in `unittest` framework.
+On another computer, join using the first computer's IP and discovery port:
 
-Run the complete test suite:
+```cmd
+python main.py B 5001 192.168.1.10:15001 --ip 192.168.1.11
+```
+
+Replace the example addresses with the actual addresses on your network. Use unique communication ports where peers share the same host. Allow the peer communication UDP port and its discovery UDP port (`port + 10000`) through the firewall. Repeat with each peer's own address and a reachable bootstrap discovery address.
+
+> **Testing note:** The automated suite exercises multiple local UDP peers and transfer/recovery scenarios. It does not, by itself, establish that a particular university or home LAN permits peer-to-peer traffic. Verify firewall rules and connectivity on the target network before a live multi-computer demonstration.
+
+## Console Commands
+
+Once a peer is running, use these commands in its terminal:
+
+| Command | Purpose |
+|---|---|
+| `/peers` | Display known peers |
+| `/files` | List manifests stored locally |
+| `/share "FILE_PATH"` | Import and distribute a file |
+| `/manifest FILE_ID IP:PORT` | Send a file manifest to a downloader |
+| `/download FILE_ID OWNER_IP:PORT "OUTPUT_PATH"` | Download and reconstruct a file |
+| `/quit` | Gracefully close the peer |
+
+Any input that is not a slash command is treated as a group chat message.
+
+### Example file-sharing workflow
+
+1. Start the peers and wait until the required storage peers appear in `/peers`.
+2. On the file owner, share a file:
+
+   ```text
+   /share "test_files/sample_2mb.bin"
+   ```
+
+3. Copy the `File ID` printed by the owner.
+4. On the downloader peer, send the owner the manifest. The destination is the downloader's **communication IP and port**:
+
+   ```text
+   /manifest FILE_ID DOWNLOADER_IP:DOWNLOADER_PORT
+   ```
+
+5. On the downloader, request the file from the owner. The owner address is its **communication IP and port**:
+
+   ```text
+   /download FILE_ID OWNER_IP:OWNER_PORT "received_file.bin"
+   ```
+
+The manifest must be received before the downloader can start the file download. The owner and the peers holding replicas must remain reachable while the operation is in progress.
+
+## Protocol Summary
+
+PeerLink packets use a fixed 28-byte header with network byte order (big-endian):
+
+```text
+!2sBBH16sIH
+```
+
+| Header field | Size |
+|---|---:|
+| Magic number (`PL`) | 2 bytes |
+| Protocol version | 1 byte |
+| Message type | 1 byte |
+| Flags | 2 bytes |
+| Sender ID | 16 bytes |
+| Sequence number | 4 bytes |
+| Payload length | 2 bytes |
+
+Key implementation parameters:
+
+| Parameter | Value |
+|---|---:|
+| Transport | UDP over IPv4 |
+| Maximum datagram | 1,200 bytes |
+| Maximum packet payload | 1,172 bytes |
+| Chunk size | 65,536 bytes (64 KiB) |
+| Default replication factor | 2 |
+| Discovery port offset | 10,000 |
+| Heartbeat interval | 3 seconds |
+| Peer timeout | 10 seconds |
+| Reliable-send ACK timeout | 1 second |
+| Reliable-send maximum attempts | 5 |
+
+The protocol defines messages for discovery, membership, chat, acknowledgements, file advertisement, file listing, chunk requests and data, replica assignment/storage, chunk-location lookup, and errors.
+
+For packet layouts, payload structures, and message-flow details, see [`docs/protocol_spec.md`](docs/protocol_spec.md).
+
+## Tests
+
+Run the complete test suite from the repository root:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-### Current Test Coverage
+The supplied source archive was tested with this command: **55 tests passed**. The tests cover packet encoding/decoding, membership callbacks, file splitting and reconstruction, manifest transfer, chunk segmentation, distribution, chunk-location lookup, multi-source downloading, failover, and replica recovery.
 
-| Component | Coverage |
-|---|---|
-| Protocol encoding and decoding | Tested |
-| File storage and reconstruction | Tested |
-| Chunk placement | Tested |
-| Chunk segmentation and reassembly | Tested |
-| Chunk receiver | Tested |
-| Actual UDP chunk transfer | Tested |
-| Manifest fragmentation and reassembly | Tested |
-| Actual UDP manifest transfer | Tested |
+The tests use local processes/sockets and simulated peer failures where appropriate. Results from automated localhost tests should not be represented as a completed physical multi-laptop LAN test.
 
-**Latest recorded test result:**
+## Design Scope and Limitations
 
-```text
-Ran 35 tests
+- PeerLink has no central file-storage server; a bootstrap peer provides initial membership introduction.
+- The current command-line interface is terminal-based; a graphical interface is not included.
+- The current protocol implementation does not provide encryption or peer authentication. Do not use it to exchange sensitive files over untrusted networks.
+- UDP is best-effort. The application adds ACK/retry behavior for supported reliable messages, but this is not a complete replacement for all TCP features.
+- The protocol document lists all message identifiers, but some individual payload definitions and message sequences may require further specification for independent third-party interoperability.
+- Multi-machine operation depends on correct LAN addressing, firewall rules, and network isolation policies.
 
-OK
-```
+## Documentation
 
-The integration tests include actual UDP communication between two locally running peers.
-
----
-
-## Development Roadmap
-
-The following features are planned or under development:
-
-- [x] Peer discovery and membership management
-- [x] Group chat communication
-- [x] Basic reliable UDP transport
-- [x] Graceful peer departure
-- [x] Heartbeat-based crash detection
-- [x] File storage and reconstruction
-- [x] Chunk placement planning
-- [x] Chunk segmentation and reassembly
-- [x] UDP chunk transfer
-- [x] Manifest fragmentation and reassembly
-- [x] UDP manifest transfer
-- [ ] CHUNK_REQUEST implementation
-- [ ] Complete end-to-end file downloads
-- [ ] Parallel multi-source downloads
-- [ ] Full replica management and redistribution
-- [ ] Download recovery after source failure
-- [ ] Four-peer integrated file-sharing demonstration
-- [ ] Final protocol documentation and performance evaluation
-
----
-
-## Academic Context
-
-This project is being developed as a Computer Networks course project.
-
-It explores practical networking concepts, including:
-
-- Connectionless communication using UDP.
-- Application-level reliability mechanisms.
-- Peer discovery and distributed membership.
-- Sequence numbers and acknowledgements.
-- Timeout and retransmission mechanisms.
-- Distributed storage and replication.
-- Data integrity and fault tolerance.
-
----
-
-## Contributors
-
-Developed as a group Computer Networks project.
-
-**Repository Maintainer:** Abdul Vassay Khaliq
-
----
+- [Protocol Specification](docs/protocol_spec.md)
 
 ## License
 
-This project is developed for academic and educational purposes.
+No license file is currently included. Unless a license is added, the repository should be treated as having no explicit open-source reuse license.
