@@ -1,3 +1,4 @@
+
 from dataclasses import dataclass
 from enum import IntEnum
 
@@ -20,6 +21,10 @@ class MessageType(IntEnum):
     ERROR = 0x0F
     REPLICA_ASSIGN = 0x10
     REPLICA_STORED = 0x11
+
+    # Automatic chunk-location discovery
+    CHUNK_LOCATION_REQUEST = 0x12
+    CHUNK_LOCATION_RESPONSE = 0x13
 
 
 @dataclass

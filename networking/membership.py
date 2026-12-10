@@ -3,42 +3,37 @@ import socket
 import struct
 import threading
 import time
-
 from dataclasses import dataclass
 
 from config import (
     LOCALHOST,
+    BIND_HOST,
     DISCOVERY_PORT_OFFSET,
     HEARTBEAT_INTERVAL,
     PEER_TIMEOUT,
     MAX_PAYLOAD_SIZE,
 )
 
+try:
+    from config import SHOW_HEARTBEATS
+except ImportError:
+    SHOW_HEARTBEATS = False
+
 from protocol.codec import encode_packet, decode_packet, ProtocolError
 from protocol.messages import MessageType, Packet
 
 
 # JOIN payload:
-# IP address = 4 bytes
-# Peer port = 2 bytes
-# Name length = 1 byte
+# IPv4 address (4 bytes), peer port (2 bytes), name length (1 byte)
 JOIN_HEADER = struct.Struct("!4sHB")
 
-# PEER_LIST:
-# Peer count = 2 bytes
+# PEER_LIST payload
 PEER_COUNT = struct.Struct("!H")
-
-# Each peer entry:
-# Peer ID = 16 bytes
-# IPv4 address = 4 bytes
-# Port = 2 bytes
-# Name length = 1 byte
 PEER_ENTRY = struct.Struct("!16s4sHB")
 
 
 @dataclass
 class PeerInfo:
-
     peer_id: bytes
     host: str
     port: int
@@ -47,7 +42,6 @@ class PeerInfo:
 
     @property
     def discovery_address(self):
-
         return (
             self.host,
             self.port + DISCOVERY_PORT_OFFSET
@@ -56,46 +50,61 @@ class PeerInfo:
 
 class MembershipManager:
 
+    def _get_peer_name(self):
+        """Safely get the local peer name, including in partial test objects."""
+        return getattr(self, "peer_name", "Unknown")
+
     def __init__(self, peer_id, peer_name, peer_port):
+
+        if not isinstance(peer_id, bytes) or len(peer_id) != 16:
+            raise ValueError("peer_id must be exactly 16 bytes.")
+
+        if not isinstance(peer_name, str) or not peer_name:
+            raise ValueError("peer_name must be a non-empty string.")
+
+        if not isinstance(peer_port, int) or not 1 <= peer_port <= 65535:
+            raise ValueError("Invalid peer port.")
 
         self.peer_id = peer_id
         self.peer_name = peer_name
         self.peer_port = peer_port
+        self.discovery_port = peer_port + DISCOVERY_PORT_OFFSET
 
-        self.discovery_port = (
-            peer_port + DISCOVERY_PORT_OFFSET
-        )
+        if self.discovery_port > 65535:
+            raise ValueError("Discovery port exceeds UDP port range.")
 
         self.sock = socket.socket(
             socket.AF_INET,
             socket.SOCK_DGRAM
         )
 
-        self.sock.bind(
-            (LOCALHOST, self.discovery_port)
-        )
-
+        self.sock.bind((BIND_HOST, self.discovery_port))
         self.sock.settimeout(0.5)
 
         self.peers = {}
+        self.peer_lock = threading.RLock()
 
-        self.peer_lock = threading.Lock()
         self.sequence_lock = threading.Lock()
-
         self.next_sequence = 1
 
         self.running = True
         self.stop_event = threading.Event()
 
-        # Receiver thread
+        self.join_handlers = []
+        self.leave_handlers = []
+
+        self.join_handler_lock = threading.Lock()
+        self.leave_handler_lock = threading.Lock()
+
         self.receiver_thread = threading.Thread(
             target=self._receive_loop,
+            name=f"{peer_name}-membership-receiver",
             daemon=True
         )
 
-        # Heartbeat and failure detection thread
         self.heartbeat_thread = threading.Thread(
             target=self._heartbeat_loop,
+            name=f"{peer_name}-heartbeat",
             daemon=True
         )
 
@@ -103,9 +112,13 @@ class MembershipManager:
         self.heartbeat_thread.start()
 
         print(
-            f"[DISCOVERY] Listening on "
+            f"[DISCOVERY] {self.peer_name} listening on "
             f"{LOCALHOST}:{self.discovery_port}"
         )
+
+    # --------------------------------------------------
+    # SEQUENCE NUMBERS
+    # --------------------------------------------------
 
     def _next_seq(self):
 
@@ -119,6 +132,10 @@ class MembershipManager:
 
             return sequence
 
+    # --------------------------------------------------
+    # SEND PACKET
+    # --------------------------------------------------
+
     def _send_packet(
         self,
         message_type,
@@ -129,7 +146,7 @@ class MembershipManager:
     ):
 
         if not self.running:
-            return
+            return False
 
         packet = Packet(
             message_type=message_type,
@@ -152,12 +169,21 @@ class MembershipManager:
                 destination
             )
 
+            return True
+
         except (OSError, ProtocolError) as error:
 
             if self.running:
                 print(
-                    f"[DISCOVERY SEND ERROR] {error}"
+                    f"[DISCOVERY SEND ERROR] "
+                    f"{self._get_peer_name()}: {error}"
                 )
+
+            return False
+
+    # --------------------------------------------------
+    # JOIN PAYLOAD
+    # --------------------------------------------------
 
     def _make_join_payload(self):
 
@@ -175,35 +201,46 @@ class MembershipManager:
             + name_bytes
         )
 
+    # --------------------------------------------------
+    # JOIN NETWORK
+    # --------------------------------------------------
+
     def join_network(self, bootstrap_address):
+
+        if not self.running:
+            raise RuntimeError("Membership manager is stopped.")
 
         payload = self._make_join_payload()
 
-        # JOIN flag 1 means:
-        # This peer requests membership information.
-
-        self._send_packet(
+        success = self._send_packet(
             MessageType.JOIN,
             payload,
             bootstrap_address,
             flags=1
         )
 
-        print(
-            f"[JOIN REQUEST] Contacting bootstrap peer "
-            f"{bootstrap_address}"
-        )
+        if success:
+            print(
+                f"[JOIN REQUEST] {self.peer_name} contacting "
+                f"bootstrap peer {bootstrap_address}"
+            )
 
-    def _upsert_peer(
-        self,
-        peer_id,
-        host,
-        port,
-        name
-    ):
+        return success
+
+    # --------------------------------------------------
+    # ADD OR UPDATE PEER
+    # --------------------------------------------------
+
+    def _upsert_peer(self, peer_id, host, port, name):
 
         if peer_id == self.peer_id:
-            return
+            return False
+
+        if not isinstance(peer_id, bytes) or len(peer_id) != 16:
+            return False
+
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            return False
 
         now = time.monotonic()
 
@@ -218,36 +255,56 @@ class MembershipManager:
                 existing.name = name
                 existing.last_seen = now
 
-            else:
+                return False
 
-                self.peers[peer_id] = PeerInfo(
-                    peer_id=peer_id,
-                    host=host,
-                    port=port,
-                    name=name,
-                    last_seen=now
-                )
+            self.peers[peer_id] = PeerInfo(
+                peer_id=peer_id,
+                host=host,
+                port=port,
+                name=name,
+                last_seen=now
+            )
 
-                print(
-                    f"[PEER JOINED] {name} "
-                    f"at {host}:{port}"
-                )
+        print(
+            f"[PEER JOINED] {self._get_peer_name()} discovered "
+            f"{name} at {host}:{port}"
+        )
+
+        return True
+
+    # --------------------------------------------------
+    # REMOVE PEER
+    # --------------------------------------------------
 
     def _remove_peer(self, peer_id):
 
         with self.peer_lock:
+            peer = self.peers.pop(peer_id, None)
 
-            peer = self.peers.pop(
-                peer_id,
-                None
-            )
+        if peer is None:
+            return False
 
-        if peer:
+        print(
+            f"[PEER LEFT] {self._get_peer_name()} removed "
+            f"{peer.name} at {peer.host}:{peer.port}"
+        )
 
-            print(
-                f"[PEER LEFT] {peer.name} "
-                f"at {peer.host}:{peer.port}"
-            )
+        with self.leave_handler_lock:
+            handlers = list(self.leave_handlers)
+
+        for handler in handlers:
+
+            threading.Thread(
+                target=self._run_leave_handler,
+                args=(handler, peer),
+                daemon=True
+            ).start()
+
+        return True
+
+    # --------------------------------------------------
+    # GET PEERS
+    # --------------------------------------------------
 
     def get_peers(self):
 
@@ -264,19 +321,63 @@ class MembershipManager:
                 for peer in self.peers.values()
             ]
 
+    # --------------------------------------------------
+    # JOIN CALLBACKS
+    # --------------------------------------------------
+
+    def register_join_handler(self, callback):
+
+        if not callable(callback):
+            raise TypeError("Join handler must be callable.")
+
+        with self.join_handler_lock:
+            self.join_handlers.append(callback)
+
+    @staticmethod
+    def _run_join_handler(callback, peer):
+
+        try:
+            callback(peer)
+
+        except Exception as error:
+            print(f"[JOIN CALLBACK ERROR] {error}")
+
+    # --------------------------------------------------
+    # LEAVE CALLBACKS
+    # --------------------------------------------------
+
+    def register_leave_handler(self, callback):
+
+        if not callable(callback):
+            raise TypeError("Leave handler must be callable.")
+
+        with self.leave_handler_lock:
+            self.leave_handlers.append(callback)
+
+    @staticmethod
+    def _run_leave_handler(callback, peer):
+
+        try:
+            callback(peer)
+
+        except Exception as error:
+            print(f"[LEAVE CALLBACK ERROR] {error}")
+
+    # --------------------------------------------------
+    # DISPLAY PEERS
+    # --------------------------------------------------
+
     def print_peers(self):
 
         peers = self.get_peers()
 
         print("\n========== PEER LIST ==========")
-
         print(
-            f"Local peer: {self.peer_name} "
+            f"Local peer: {self._get_peer_name()} "
             f"({LOCALHOST}:{self.peer_port})"
         )
 
         if not peers:
-
             print("No other peers connected.")
 
         else:
@@ -291,48 +392,52 @@ class MembershipManager:
 
         print("===============================\n")
 
+    # --------------------------------------------------
+    # SEND PEER LIST
+    # --------------------------------------------------
+
     def _send_peer_list(self, destination):
 
-        now = time.monotonic()
+        peers = self.get_peers()
 
-        # Include ourselves in the list.
         entries = [
             PeerInfo(
                 peer_id=self.peer_id,
                 host=LOCALHOST,
                 port=self.peer_port,
                 name=self.peer_name,
-                last_seen=now
+                last_seen=time.monotonic()
             )
         ]
 
-        entries.extend(self.get_peers())
+        entries.extend(peers)
 
-        payload = bytearray()
+        if len(entries) > 65535:
+            print("[ERROR] Too many peers for peer list.")
+            return
 
-        payload.extend(
-            PEER_COUNT.pack(len(entries))
-        )
+        payload = bytearray(PEER_COUNT.pack(len(entries)))
 
         for peer in entries:
 
             name_bytes = peer.name.encode("utf-8")
 
-            entry = PEER_ENTRY.pack(
-                peer.peer_id,
-                socket.inet_aton(peer.host),
-                peer.port,
-                len(name_bytes)
+            if len(name_bytes) > 255:
+                continue
+
+            payload.extend(
+                PEER_ENTRY.pack(
+                    peer.peer_id,
+                    socket.inet_aton(peer.host),
+                    peer.port,
+                    len(name_bytes)
+                )
             )
 
-            payload.extend(entry)
             payload.extend(name_bytes)
 
         if len(payload) > MAX_PAYLOAD_SIZE:
-
-            print(
-                "[ERROR] Peer list exceeds packet size."
-            )
+            print("[ERROR] Peer list exceeds packet size.")
             return
 
         self._send_packet(
@@ -342,23 +447,26 @@ class MembershipManager:
         )
 
         print(
-            f"[PEER LIST SENT] "
+            f"[PEER LIST SENT] {self._get_peer_name()} sent "
             f"{len(entries)} entries to {destination}"
         )
 
+    # --------------------------------------------------
+    # FORWARD JOIN
+    # --------------------------------------------------
+
     def _forward_join(self, joining_peer, destination):
+
+        name_bytes = joining_peer.name.encode("utf-8")
 
         payload = (
             JOIN_HEADER.pack(
                 socket.inet_aton(joining_peer.host),
                 joining_peer.port,
-                len(joining_peer.name.encode("utf-8"))
+                len(name_bytes)
             )
-            + joining_peer.name.encode("utf-8")
+            + name_bytes
         )
-
-        # Forward the joining peer's identity,
-        # rather than our own identity.
 
         self._send_packet(
             MessageType.JOIN,
@@ -368,22 +476,22 @@ class MembershipManager:
             sender_id=joining_peer.peer_id
         )
 
-    def _handle_join(self, packet):
+    # --------------------------------------------------
+    # HANDLE JOIN
+    # --------------------------------------------------
+
+    def _handle_join(self, packet, address=None):
 
         if len(packet.payload) < JOIN_HEADER.size:
             return
 
         try:
 
-            ip_bytes, port, name_length = (
-                JOIN_HEADER.unpack(
-                    packet.payload[:JOIN_HEADER.size]
-                )
+            ip_bytes, port, name_length = JOIN_HEADER.unpack(
+                packet.payload[:JOIN_HEADER.size]
             )
 
-            name_bytes = packet.payload[
-                JOIN_HEADER.size:
-            ]
+            name_bytes = packet.payload[JOIN_HEADER.size:]
 
             if len(name_bytes) != name_length:
                 return
@@ -394,26 +502,49 @@ class MembershipManager:
             if not 1 <= port <= 65535:
                 return
 
-        except (ValueError, UnicodeDecodeError, struct.error):
+            # A direct join comes straight from the joining laptop, so the
+            # source IP of the packet is the address that actually works
+            # (the advertised IP can be wrong on multi-adapter laptops).
+            if packet.flags & 1 and address is not None:
+                host = address[0]
+
+        except (
+            ValueError,
+            UnicodeDecodeError,
+            struct.error
+        ):
             return
 
-        self._upsert_peer(
+        is_new_peer = self._upsert_peer(
             packet.sender_id,
             host,
             port,
             name
         )
 
-        # A JOIN with flag 1 is an initial join request.
         if packet.flags & 1:
 
-            # Give the joining peer our current membership list.
             self._send_peer_list(
                 (host, port + DISCOVERY_PORT_OFFSET)
             )
 
-            # Inform existing peers about the new member.
-            existing_peers = self.get_peers()
+            for peer in self.get_peers():
+
+                if peer.peer_id == packet.sender_id:
+                    continue
+
+                self._forward_join(
+                    PeerInfo(
+                        peer_id=packet.sender_id,
+                        host=host,
+                        port=port,
+                        name=name,
+                        last_seen=time.monotonic()
+                    ),
+                    peer.discovery_address
+                )
+
+        if is_new_peer:
 
             joining_peer = PeerInfo(
                 peer_id=packet.sender_id,
@@ -423,17 +554,22 @@ class MembershipManager:
                 last_seen=time.monotonic()
             )
 
-            for peer in existing_peers:
+            with self.join_handler_lock:
+                handlers = list(self.join_handlers)
 
-                if peer.peer_id == packet.sender_id:
-                    continue
+            for handler in handlers:
 
-                self._forward_join(
-                    joining_peer,
-                    peer.discovery_address
-                )
+                threading.Thread(
+                    target=self._run_join_handler,
+                    args=(handler, joining_peer),
+                    daemon=True
+                ).start()
 
-    def _handle_peer_list(self, payload):
+    # --------------------------------------------------
+    # HANDLE PEER LIST
+    # --------------------------------------------------
+
+    def _handle_peer_list(self, payload, sender_id=None, address=None):
 
         if len(payload) < PEER_COUNT.size:
             return
@@ -448,10 +584,7 @@ class MembershipManager:
 
             for _ in range(count):
 
-                if (
-                    len(payload) - offset
-                    < PEER_ENTRY.size
-                ):
+                if len(payload) - offset < PEER_ENTRY.size:
                     raise ValueError("Incomplete peer entry.")
 
                 (
@@ -474,11 +607,20 @@ class MembershipManager:
 
                 offset += name_length
 
+                if not 1 <= port <= 65535:
+                    raise ValueError("Invalid peer port.")
+
                 host = socket.inet_ntoa(ip_bytes)
                 name = name_bytes.decode("utf-8")
 
-                if not 1 <= port <= 65535:
-                    raise ValueError("Invalid peer port.")
+                # The bootstrap peer's own entry: trust the IP it
+                # actually replied from.
+                if (
+                    address is not None
+                    and sender_id is not None
+                    and peer_id == sender_id
+                ):
+                    host = address[0]
 
                 self._upsert_peer(
                     peer_id,
@@ -491,7 +633,7 @@ class MembershipManager:
                 raise ValueError("Unexpected trailing data.")
 
             print(
-                f"[PEER LIST RECEIVED] "
+                f"[PEER LIST RECEIVED] {self._get_peer_name()}: "
                 f"{count} entries processed."
             )
 
@@ -503,23 +645,54 @@ class MembershipManager:
             struct.error
         ) as error:
 
-            print(
-                f"[INVALID PEER LIST] {error}"
-            )
+            print(f"[INVALID PEER LIST] {error}")
 
-    def _handle_heartbeat(self, packet):
+    # --------------------------------------------------
+    # HANDLE HEARTBEAT
+    # --------------------------------------------------
+
+    def _handle_heartbeat(self, packet, address=None):
+
+        now = time.monotonic()
 
         with self.peer_lock:
 
             peer = self.peers.get(packet.sender_id)
 
-            if peer:
+            if peer is None:
 
-                peer.last_seen = time.monotonic()
+                print(
+                    f"[HEARTBEAT IGNORED] {self._get_peer_name()}: "
+                    f"unknown peer ID {packet.sender_id.hex()}"
+                )
+                return
+
+            peer.last_seen = now
+            peer_name = peer.name
+
+            # Keep the peer's address in sync with where it really is.
+            if address is not None and peer.host != address[0]:
+                print(
+                    f"[ADDRESS UPDATE] {peer_name}: "
+                    f"{peer.host} -> {address[0]}"
+                )
+                peer.host = address[0]
+
+        #print(
+         #   f"[HEARTBEAT RECEIVED] {self._get_peer_name()} <- "
+          #  f"{peer_name}"
+           # + (f" from {address}" if address else "")
+        #)
+
+    # --------------------------------------------------
+    # RECEIVE LOOP
+    # --------------------------------------------------
 
     def _receive_loop(self):
 
-        print("[DISCOVERY] Receiver thread started.")
+        print(
+            f"[DISCOVERY] {self._get_peer_name()} receiver thread started."
+        )
 
         while self.running:
 
@@ -530,12 +703,35 @@ class MembershipManager:
             except socket.timeout:
                 continue
 
-            except OSError:
+            except OSError as error:
 
-                if self.running:
-                    print("[DISCOVERY] Socket error.")
+                if not self.running:
+                    break
 
-                break
+                error_code = (
+                    getattr(error, "winerror", None)
+                    or getattr(error, "errno", None)
+                )
+
+                # Windows WSAECONNRESET (10054) can occur
+                # after sending UDP data to a crashed peer.
+                # It does not mean this socket has stopped working.
+                if error_code == 10054:
+
+                    print(
+                        f"[DISCOVERY] Ignoring UDP "
+                        f"port-unreachable response on "
+                        f"{self._get_peer_name()}; receiver remains active."
+                    )
+
+                    continue
+
+                print(
+                    f"[DISCOVERY SOCKET ERROR] "
+                    f"{self._get_peer_name()}: {error}"
+                )
+
+                continue
 
             try:
 
@@ -544,69 +740,105 @@ class MembershipManager:
             except ProtocolError as error:
 
                 print(
-                    f"[INVALID DISCOVERY PACKET] {error}"
+                    f"[INVALID DISCOVERY PACKET] "
+                    f"{self._get_peer_name()}: {error}"
                 )
                 continue
 
             if packet.sender_id == self.peer_id:
                 continue
 
+            if (
+                SHOW_HEARTBEATS
+                or packet.message_type != MessageType.HEARTBEAT
+            ):
+                print(
+                    f"[DISCOVERY PACKET] {self._get_peer_name()} received "
+                    f"{packet.message_type.name} from "
+                    f"{packet.sender_id.hex()[:12]} at {address}"
+                )
+
             if packet.message_type == MessageType.JOIN:
 
-                self._handle_join(packet)
+                self._handle_join(packet, address)
 
             elif packet.message_type == MessageType.PEER_LIST:
 
-                self._handle_peer_list(packet.payload)
+                self._handle_peer_list(
+                    packet.payload,
+                    packet.sender_id,
+                    address
+                )
 
             elif packet.message_type == MessageType.HEARTBEAT:
 
-                self._handle_heartbeat(packet)
+                self._handle_heartbeat(packet, address)
 
             elif packet.message_type == MessageType.LEAVE:
 
                 self._remove_peer(packet.sender_id)
 
-        print("[DISCOVERY] Receiver thread stopped.")
+        print(
+            f"[DISCOVERY] {self._get_peer_name()} receiver thread stopped."
+        )
+
+    # --------------------------------------------------
+    # HEARTBEAT AND FAILURE DETECTION
+    # --------------------------------------------------
 
     def _heartbeat_loop(self):
 
         while self.running:
 
-            if self.stop_event.wait(
-                HEARTBEAT_INTERVAL
-            ):
+            if self.stop_event.wait(HEARTBEAT_INTERVAL):
                 break
 
             now = time.monotonic()
-
             peers = self.get_peers()
 
             for peer in peers:
 
-                # Remove peers that have stopped responding.
-                if now - peer.last_seen > PEER_TIMEOUT:
+                if not self.running:
+                    break
 
-                    self._remove_peer(
-                        peer.peer_id
+                elapsed = now - peer.last_seen
+
+                if elapsed > PEER_TIMEOUT:
+
+                    print(
+                        f"[HEARTBEAT TIMEOUT] {self._get_peer_name()} "
+                        f"considers {peer.name} disconnected "
+                        f"({elapsed:.1f}s without heartbeat)."
                     )
+
+                    self._remove_peer(peer.peer_id)
                     continue
 
-                # Send heartbeat to active peers.
-                self._send_packet(
+                sent = self._send_packet(
                     MessageType.HEARTBEAT,
                     b"",
                     peer.discovery_address
                 )
 
-        print("[HEARTBEAT] Thread stopped.")
+                if sent and SHOW_HEARTBEATS:
+
+                    print(
+                        f"[HEARTBEAT SENT] {self._get_peer_name()} -> "
+                        f"{peer.name} at {peer.discovery_address}"
+                    )
+
+        print(f"[HEARTBEAT] {self._get_peer_name()} thread stopped.")
+
+    # --------------------------------------------------
+    # SHUTDOWN
+    # --------------------------------------------------
 
     def close(self):
 
         if not self.running:
             return
 
-        # Notify other peers before shutting down.
+        # Send graceful LEAVE notifications before shutting down.
         for peer in self.get_peers():
 
             self._send_packet(
@@ -618,9 +850,14 @@ class MembershipManager:
         self.running = False
         self.stop_event.set()
 
-        self.sock.close()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
-        self.receiver_thread.join(timeout=2)
-        self.heartbeat_thread.join(timeout=2)
+        self.receiver_thread.join(timeout=1.0)
+        self.heartbeat_thread.join(timeout=1.0)
 
-        print("[DISCOVERY] Membership manager stopped.")
+        print(
+            f"[DISCOVERY] {self._get_peer_name()} membership manager stopped."
+        )

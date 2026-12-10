@@ -3,7 +3,7 @@ import socket
 import struct
 import threading
 
-from config import LOCALHOST, MAX_DATAGRAM_SIZE
+from config import LOCALHOST, BIND_HOST, MAX_DATAGRAM_SIZE
 from protocol.codec import (
     encode_packet,
     decode_packet,
@@ -32,7 +32,7 @@ class UDPTransport:
             socket.SOCK_DGRAM
         )
 
-        self.sock.bind((LOCALHOST, port))
+        self.sock.bind((BIND_HOST, port))
         self.sock.settimeout(0.5)
 
         self.next_sequence = 1
