@@ -1,284 +1,232 @@
 # PeerLink
 
-**Decentralized UDP Group Communication and Fault-Tolerant Distributed File Sharing**
+PeerLink is a peer-to-peer group chat and file-sharing system that runs over UDP. It has no central server and no central storage. Every peer runs the same program and works as both client and server.
 
-PeerLink is a Python-based peer-to-peer (P2P) application that combines group messaging with distributed file storage. Peers discover one another, exchange messages directly over UDP, and cooperate to store, replicate, locate, and download file chunks.
+- **Membership:** a new peer joins through any running peer (the bootstrap). Peers then send each other heartbeats every 3 s. A peer that is silent for more than 10 s is removed. `/quit` sends a LEAVE message.
+- **Group chat:** each message is sent to every peer with a reliable stop-and-wait protocol (ACK, 1 s timeout, up to 5 attempts). Duplicates are dropped, and each sender's messages arrive in order.
+- **Reliable transfer over UDP:** sequence numbers, ACKs, retransmission and a duplicate filter, all in `networking/transport.py`. There is no congestion control, as the brief allows.
+- **Distributed storage:** files are split into 64 KiB chunks named by their SHA-256 hash. Each chunk is stored on 2 storage peers. No storage peer holds the whole file.
+- **Joining peers:** the file owner sends a new peer the manifest and its share of the chunks.
+- **Multi-source download:** chunks are downloaded in parallel (one thread per chunk) from different replicas. Each chunk and the final file are checked with SHA-256.
+- **Fault tolerance:** if a source stops answering, the downloader moves to the next replica. When a peer leaves or crashes, the owner copies its chunks to other peers (re-replication).
 
-The design avoids a central file-storage server: participating peers contribute storage and serve chunks to other peers. A bootstrap peer is used to introduce a joining peer to the network; it is not a central file repository.
+The protocol is specified in [docs/protocol_spec.md](docs/protocol_spec.md) and in the project report ([report/PeerLink_Report.docx](report/PeerLink_Report.docx) / [.pdf](report/PeerLink_Report.pdf)).
 
-## Project Team
-
-| # | Name | CMS ID |
-|---|---|---:|
-| 1 | Abdul Vassay | 502270 |
-| 2 | Ibrahim Umar | 432295 |
-| 3 | Atif Qayyum | 482865 |
-| 4 | Syed Muhammad Abdullah Shah | 501104 |
-
-**Instructor:** Dr Umer Farooq
-**Department:** Computer & Software Engineering, CEME, NUST
-
-## Main Features
-
-### Peer discovery and membership
-- A peer can start a network or join through a known bootstrap peer.
-- Membership information is exchanged using `JOIN` and `PEER_LIST` messages.
-- Heartbeats are sent periodically; peers that exceed the configured timeout are removed.
-- Graceful departure is announced with a `LEAVE` message.
-- Membership callbacks allow file distribution and replica-recovery logic to react to peer joins and departures.
-
-### Group communication
-- Text entered in a peer's console is sent to the known peers as a `CHAT` message.
-- The UDP transport uses acknowledgements, retransmission, and duplicate detection for supported reliable messages.
-
-### Distributed file sharing
-- Files are imported into a manifest and divided into fixed-size chunks (64 KiB by default).
-- Chunks are placed on storage peers using a deterministic round-robin placement plan.
-- The configured replication factor is **2**; replicas for a chunk are assigned to distinct peers.
-- Peers exchange file manifests and request chunks from peers that advertise their locations.
-- A downloader can obtain different chunks from different peers and reconstruct the original file.
-- Chunk and reconstructed-file integrity are checked using SHA-256 hashes.
-
-### Fault tolerance
-- Heartbeat timeouts and graceful leave notifications update membership.
-- The distribution and registry services remove departed peers from chunk-location information and can restore lost replicas when a surviving copy is available.
-- The downloader can fall back to another replica if a chunk source becomes unavailable.
-
-## Technology
-
-- **Language:** Python 3
-- **Networking:** IPv4 UDP sockets
-- **Reliability:** Application-level ACKs, retransmission, and duplicate suppression
-- **Serialization:** Binary packet headers and compact JSON manifests
-- **Integrity:** SHA-256
-- **Testing:** Python `unittest`
-
-The project uses Python's standard library; `requirements.txt` is currently empty.
-
-## Repository Structure
-
-```text
-PeerLink/
-├── config.py
-├── main.py
-├── control.py
-├── control_client.py
-├── networking/
-│   ├── membership.py
-│   └── transport.py
-├── protocol/
-│   ├── codec.py
-│   ├── messages.py
-│   ├── manifest_transfer.py
-│   ├── chunk_request.py
-│   ├── chunk_request_service.py
-│   ├── chunk_transfer.py
-│   ├── chunk_receiver.py
-│   ├── chunk_location_service.py
-│   ├── distribution_service.py
-│   └── multi_source_downloader.py
-├── storage/
-│   ├── file_manager.py
-│   ├── placement.py
-│   └── chunk_registry.py
-├── tests/
-└── docs/
-    └── protocol_spec.md
-```
+---
 
 ## Requirements
 
-- Windows, Linux, or macOS
-- Python 3.10+ (the project was developed and tested with Python 3.14)
-- A terminal
-- For multi-machine use: peers must be able to reach one another over the LAN, and the relevant UDP ports must be allowed by the host firewall.
+- **Python 3.10 or newer** (tested with 3.12). On Windows, use Windows Python in PowerShell or cmd, not WSL. Check with `python --version`.
+- **Standard library only.** No `pip install` is needed (`requirements.txt` is empty). `pytest` is optional and only used to run the tests.
+- Every peer needs its own UDP port. It also opens three ports of its own:
 
-No third-party Python package is listed in `requirements.txt`.
+| Port | Protocol | Used for |
+|---|---|---|
+| `PORT` (e.g. 5001) | UDP | chat, file transfer, ACKs |
+| `PORT + 10000` (e.g. 15001) | UDP | discovery: JOIN, PEER_LIST, HEARTBEAT, LEAVE |
+| `PORT + 20000` (e.g. 25001) | TCP, 127.0.0.1 only | local control channel (`control_client.py`) |
 
-## Setup
+---
 
-Clone the repository:
+## 1. One-time setup (on every laptop)
 
-```bash
-git clone https://github.com/abdul99088/PeerLink.git
-cd PeerLink
+**Same code everywhere.** Copy the latest `PeerLink` folder to every laptop. It must include the updated `config.py` and the `networking\` files.
+
+**Python.** Use Windows Python 3 in PowerShell or cmd, not WSL. Check it with:
+
+```
+python --version
 ```
 
-Create and activate a virtual environment (optional):
+**Firewall.** Run these once in an **admin** PowerShell:
 
-**Windows CMD**
-```cmd
-python -m venv .venv
-.venv\Scripts\activate
+```
+netsh advfirewall firewall add rule name="PeerLink" dir=in action=allow protocol=UDP localport=5001-5010,15001-15010
+netsh advfirewall firewall add rule name="Allow Ping" dir=in action=allow protocol=icmpv4:8,any
 ```
 
-**PowerShell**
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+## 2. Connect to the same network
+
+1. Connect all laptops to the **same phone hotspot**. Campus Wi-Fi blocks laptop-to-laptop traffic.
+2. On each laptop, run `ipconfig` and note the Wi-Fi IPv4 address, e.g. `172.20.10.3`.
+3. From each laptop, ping another one, e.g. `ping 172.20.10.3`. You must get real `Reply from …` lines.
+
+## 3. Start the peers
+
+Open a terminal in the PeerLink folder (for example `cd D:\PeerLink`).
+
+**First laptop: the bootstrap peer (A)**
+
+```
+python main.py A 5001 --ip <A's IP>
 ```
 
-There are no third-party requirements to install at present.
+**Every other peer joins A**
 
-## Run PeerLink
-
-Each peer needs a unique name and communication port. The discovery port is calculated automatically:
-
-```text
-Discovery port = Communication port + 10000
+```
+python main.py B 5002 <A's IP>:15001 --ip <this laptop's IP>
+python main.py C 5003 <A's IP>:15001 --ip <this laptop's IP>
+python main.py D 5004 <A's IP>:15001 --ip <this laptop's IP>
 ```
 
-For example, a peer using communication port `5001` listens for membership traffic on discovery port `15001`.
+Rules:
 
-### Start the bootstrap peer
+- The join address is **A's IP : 15001**, which is the discovery port (A's port + 10000).
+- Every peer needs a **different name**: A, B, C, D. A name can be up to 16 bytes.
+- Peers on the **same laptop** need **different ports**: 5001, 5002, 5003…
+- `--ip` is optional. If you leave it out, the IP is auto-detected. You can also set the `PEERLINK_IP` environment variable instead.
+- The bootstrap peer is only needed to join. Once a peer has joined, it talks to every other peer directly. Any running peer can act as the bootstrap for a later peer.
 
-In the first terminal:
+**Example (hotspot):**
 
-```bash
-python main.py A 5001
-```
-
-This peer starts a new network and waits for other peers to join.
-
-### Start additional peers
-
-In separate terminals on the **same computer**, for example:
-
-```bash
-python main.py B 5002 127.0.0.1:15001
-python main.py C 5003 127.0.0.1:15001
-python main.py D 5004 127.0.0.1:15001
-```
-
-The bootstrap argument is the bootstrap peer's **discovery address**, not its communication port.
-
-### Run on different computers (LAN)
-
-The current configuration binds the UDP sockets to `0.0.0.0` and advertises a selected LAN IPv4 address. Each machine must use its own reachable LAN address.
-
-On each computer, find its IPv4 address (Windows):
-
-```cmd
-ipconfig
-```
-
-Start the first peer, specifying its LAN address:
-
-```cmd
-python main.py A 5001 --ip 192.168.1.10
-```
-
-On another computer, join using the first computer's IP and discovery port:
-
-```cmd
-python main.py B 5001 192.168.1.10:15001 --ip 192.168.1.11
-```
-
-Replace the example addresses with the actual addresses on your network. Use unique communication ports where peers share the same host. Allow the peer communication UDP port and its discovery UDP port (`port + 10000`) through the firewall. Repeat with each peer's own address and a reachable bootstrap discovery address.
-
-> **Testing note:** The automated suite exercises multiple local UDP peers and transfer/recovery scenarios. It does not, by itself, establish that a particular university or home LAN permits peer-to-peer traffic. Verify firewall rules and connectivity on the target network before a live multi-computer demonstration.
-
-## Console Commands
-
-Once a peer is running, use these commands in its terminal:
-
-| Command | Purpose |
+| Laptop | Command |
 |---|---|
-| `/peers` | Display known peers |
-| `/files` | List manifests stored locally |
-| `/share "FILE_PATH"` | Import and distribute a file |
-| `/manifest FILE_ID IP:PORT` | Send a file manifest to a downloader |
-| `/download FILE_ID OWNER_IP:PORT "OUTPUT_PATH"` | Download and reconstruct a file |
-| `/quit` | Gracefully close the peer |
+| 172.20.10.3 | `python main.py A 5001 --ip 172.20.10.3` |
+| 172.20.10.2 | `python main.py B 5002 172.20.10.3:15001 --ip 172.20.10.2` |
+| 172.20.10.5 | `python main.py C 5003 172.20.10.3:15001 --ip 172.20.10.5` |
+| 172.20.10.4 | `python main.py D 5004 172.20.10.3:15001 --ip 172.20.10.4` |
 
-Any input that is not a slash command is treated as a group chat message.
+**Same laptop (loopback test).** All four peers can also run on one machine in four terminals:
 
-### Example file-sharing workflow
-
-1. Start the peers and wait until the required storage peers appear in `/peers`.
-2. On the file owner, share a file:
-
-   ```text
-   /share "test_files/sample_2mb.bin"
-   ```
-
-3. Copy the `File ID` printed by the owner.
-4. On the downloader peer, send the owner the manifest. The destination is the downloader's **communication IP and port**:
-
-   ```text
-   /manifest FILE_ID DOWNLOADER_IP:DOWNLOADER_PORT
-   ```
-
-5. On the downloader, request the file from the owner. The owner address is its **communication IP and port**:
-
-   ```text
-   /download FILE_ID OWNER_IP:OWNER_PORT "received_file.bin"
-   ```
-
-The manifest must be received before the downloader can start the file download. The owner and the peers holding replicas must remain reachable while the operation is in progress.
-
-## Protocol Summary
-
-PeerLink packets use a fixed 28-byte header with network byte order (big-endian):
-
-```text
-!2sBBH16sIH
+```
+python main.py A 5001 --ip 127.0.0.1
+python main.py B 5002 127.0.0.1:15001 --ip 127.0.0.1
+python main.py C 5003 127.0.0.1:15001 --ip 127.0.0.1
+python main.py D 5004 127.0.0.1:15001 --ip 127.0.0.1
 ```
 
-| Header field | Size |
-|---|---:|
-| Magic number (`PL`) | 2 bytes |
-| Protocol version | 1 byte |
-| Message type | 1 byte |
-| Flags | 2 bytes |
-| Sender ID | 16 bytes |
-| Sequence number | 4 bytes |
-| Payload length | 2 bytes |
+## 4. Commands (type them inside a peer terminal)
 
-Key implementation parameters:
+| Command | What it does |
+|---|---|
+| `/peers` | Lists connected peers. Run this first to check everyone joined. |
+| `hello` (any text) | Group chat. You should see `[DELIVERED] Acknowledged by …`. |
+| `/files` | Lists the file manifests this peer knows about. |
+| `/share "path\to\file"` | Splits the file into chunks and stores 2 copies of each across peers. Needs at least 3 other peers. |
+| `/manifest FILE_ID IP:PORT` | Run on the owner. Sends the file info to a downloader. |
+| `/download FILE_ID OWNER_IP:PORT "output.pdf"` | Run on the downloader. Fetches all the chunks and rebuilds the file. |
+| `/quit` | Leaves the network cleanly (sends LEAVE to every peer). |
 
-| Parameter | Value |
-|---|---:|
-| Transport | UDP over IPv4 |
-| Maximum datagram | 1,200 bytes |
-| Maximum packet payload | 1,172 bytes |
-| Chunk size | 65,536 bytes (64 KiB) |
-| Default replication factor | 2 |
-| Discovery port offset | 10,000 |
-| Heartbeat interval | 3 seconds |
-| Peer timeout | 10 seconds |
-| Reliable-send ACK timeout | 1 second |
-| Reliable-send maximum attempts | 5 |
+Commands can also be sent from another terminal on the same laptop through the control channel:
 
-The protocol defines messages for discovery, membership, chat, acknowledgements, file advertisement, file listing, chunk requests and data, replica assignment/storage, chunk-location lookup, and errors.
-
-For packet layouts, payload structures, and message-flow details, see [`docs/protocol_spec.md`](docs/protocol_spec.md).
-
-## Tests
-
-Run the complete test suite from the repository root:
-
-```bash
-python -m unittest discover -s tests -v
+```
+python control_client.py 5002 /peers
+python control_client.py 5002 /download FILE_ID 172.20.10.3:5001 out.pdf
 ```
 
-The supplied source archive was tested with this command: **55 tests passed**. The tests cover packet encoding/decoding, membership callbacks, file splitting and reconstruction, manifest transfer, chunk segmentation, distribution, chunk-location lookup, multi-source downloading, failover, and replica recovery.
+## 5. Full demo flow
 
-The tests use local processes/sockets and simulated peer failures where appropriate. Results from automated localhost tests should not be represented as a completed physical multi-laptop LAN test.
+1. Start A, B, C, D, then run `/peers` on A. It should list 3 peers.
+2. **Chat:** type `hello` on A. Each other peer should acknowledge it.
+3. **Share:** on A, run
 
-## Design Scope and Limitations
+   ```
+   /share "C:\path\to\file.pdf"
+   ```
 
-- PeerLink has no central file-storage server; a bootstrap peer provides initial membership introduction.
-- The current command-line interface is terminal-based; a graphical interface is not included.
-- The current protocol implementation does not provide encryption or peer authentication. Do not use it to exchange sensitive files over untrusted networks.
-- UDP is best-effort. The application adds ACK/retry behavior for supported reliable messages, but this is not a complete replacement for all TCP features.
-- The protocol document lists all message identifiers, but some individual payload definitions and message sequences may require further specification for independent third-party interoperability.
-- Multi-machine operation depends on correct LAN addressing, firewall rules, and network isolation policies.
+   Copy the File ID printed after `[SHARE SUCCESSFUL]`.
+4. **Send file info to B:** on A, run
 
-## Documentation
+   ```
+   /manifest <FILE_ID> <B's IP>:5002
+   ```
+5. **Download:** on B, run
 
-- [Protocol Specification](docs/protocol_spec.md)
+   ```
+   /download <FILE_ID> <A's IP>:5001 "downloaded.pdf"
+   ```
 
-## License
+   Then open the file to check it.
+6. **Fault-tolerance demo:** `/quit` peer C. A shows `[PEER LEFT]`, then `[RE-REPLICATION COMPLETE]`. Download again on B with a new filename, and it still works.
+7. **Rejoin demo:** start C again. A shows `[AUTOMATIC DISTRIBUTION TRIGGERED]` and sends chunks to C.
 
-No license file is currently included. Unless a license is added, the repository should be treated as having no explicit open-source reuse license.
+### Notes for the live demo (killing a peer during a download)
+
+- Use a file of **at least 2 MB** (e.g. `demo_2mb.bin`, 32 chunks), so the download lasts long enough to kill a source.
+- Download on a peer that has **not** downloaded this file before. A finished download leaves every chunk in that peer's `peer_data\<NAME>\chunks`, so a second download is served from local storage. A storage peer also skips the chunks it already holds.
+- To simulate a **crash**, close the source peer's terminal window, or run `taskkill /F /PID <pid>`. `/quit` is a **graceful** leave.
+- When a source dies mid-chunk, the downloader waits until that chunk's deadline (20 s in `main.py`). It prints `[CHUNK TIMEOUT]` and then requests the chunk from the next replica. If the source is already dead when the request is sent, the switch happens after 3 unacknowledged attempts (about 3 s) with `[SOURCE UNAVAILABLE]`.
+- A crash is detected by the other peers after 10 to 13 s without heartbeats (`[HEARTBEAT TIMEOUT]`). A graceful `/quit` is detected immediately.
+- Keep the **owner (A) running**. A holds the chunk-location registry for the files it shared, and it is the source for re-replication.
+
+## 6. Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Ping says *Destination host unreachable* | The network blocks laptop-to-laptop traffic. Use a hotspot. |
+| Ping says *Request timed out* | Firewall. Add the rules from step 1. |
+| `/peers` shows nobody | Check you joined with `:15001` and A's current IP. |
+| A peer shows the wrong IP | Restart it with `--ip <correct IP>`. |
+| *Need at least three connected storage peers* | Start one more peer. |
+| `$env:` error in cmd | In cmd, use `set PEERLINK_IP=…`, or just use `--ip`. |
+| Want to see heartbeats | Set `SHOW_HEARTBEATS = True` in `config.py`. |
+| *Manifest not found* on `/download` | Run `/manifest FILE_ID <downloader IP>:<downloader port>` on the owner first. |
+| *Address already in use* | Another peer on this laptop uses that port. Pick another port. |
+
+---
+
+## Project structure
+
+```
+PeerLink/
+├── main.py                      # entry point, CLI, wiring of all services
+├── config.py                    # protocol constants, ports, timers, --ip handling
+├── control.py                   # local TCP control channel (PORT + 20000)
+├── control_client.py            # sends one command to a running peer
+├── networking/
+│   ├── transport.py             # UDP socket, reliable send (ACK/retransmit), duplicate filter
+│   └── membership.py            # JOIN, PEER_LIST, HEARTBEAT, LEAVE, failure detection
+├── protocol/
+│   ├── messages.py              # message type numbers, Packet
+│   ├── codec.py                 # 28-byte header encode/decode and validation
+│   ├── manifest_transfer.py     # manifest fragmentation (FILE_ADVERTISE)
+│   ├── chunk_transfer.py        # chunk -> 61 segments with a 92-byte header
+│   ├── chunk_receiver.py        # reassembly + SHA-256 check
+│   ├── chunk_request.py         # CHUNK_REQUEST payload
+│   ├── chunk_request_service.py # serves chunk requests
+│   ├── chunk_location_service.py# CHUNK_LOCATION_REQUEST / RESPONSE
+│   ├── distribution_service.py  # placement, hand-over to new peers, re-replication
+│   └── multi_source_downloader.py # parallel download with replica failover
+├── storage/
+│   ├── file_manager.py          # chunking, SHA-256 chunk store, manifests, rebuild
+│   ├── placement.py             # round-robin replica placement (R = 2)
+│   └── chunk_registry.py        # (file, chunk) -> holders
+├── tests/                       # 55 unit and real-UDP integration tests
+├── benchmarks/run_benchmarks.py # measurements used in the report
+├── docs/protocol_spec.md        # protocol specification
+└── report/                      # report (.docx/.pdf), figures and scripts
+```
+
+Each peer stores its data in `peer_data/<NAME>/chunks` (chunk files named by SHA-256) and `peer_data/<NAME>/manifests` (one JSON manifest per file).
+
+## Configuration (`config.py`)
+
+| Setting | Value | Meaning |
+|---|---|---|
+| `PROTOCOL_VERSION` | 1 | version byte in every header |
+| `MAX_DATAGRAM_SIZE` | 1200 | largest UDP datagram (28-byte header + 1,172 bytes of payload) |
+| `DISCOVERY_PORT_OFFSET` | 10000 | discovery port = PORT + 10000 |
+| `HEARTBEAT_INTERVAL` | 3.0 s | heartbeat period |
+| `PEER_TIMEOUT` | 10.0 s | silence before a peer is removed |
+| `SHOW_HEARTBEATS` | False | print every heartbeat |
+
+The chunk size is 64 KiB (`storage/file_manager.py`). The replication factor is 2 (`main.py`).
+
+## Running the tests
+
+From the project folder:
+
+```
+python -m pytest tests -q
+```
+
+The result is `55 passed` (about 25 s). The tests use real UDP sockets on ports 5600 to 5800.
+
+## Reproducing the measurements
+
+```
+python benchmarks/run_benchmarks.py      # writes benchmarks/results.json (takes a few minutes)
+python report/make_charts.py             # draws the result graphs into report/figures
+```
+
+The benchmark uses the real PeerLink classes over loopback UDP. Packet loss is injected only inside the benchmark script, by wrapping each socket's `sendto`.
